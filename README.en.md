@@ -124,12 +124,16 @@ The gateway loads it on start and hot-loads new plugin binaries at runtime.
 | v0.1.x / v0.2.x | 4 | Any gateway that accepts `APIVersion == 4` |
 | v0.3.x – v0.5.x | 4 | Same as above |
 | v0.6.x | 5 | Any gateway that accepts `APIVersion == 5` |
+| v0.7.x | 6 | Any gateway that accepts `APIVersion == 6` |
 
 The wire protocol is versioned independently from the SDK's semver, and only
 `APIVersion` decides whether a plugin loads: SDK v0.6.0 bumps the protocol to 5
-(read requests gain a point-level layout field), so plugins built against 0.6.x
-**cannot** load on a gateway that only accepts 4, and vice versa. A mismatch is
-rejected at handshake time, never silently misinterpreted.
+(read requests gain a point-level layout field) and v0.7.0 bumps it to 6 (read
+replies gain a source timestamp), so plugins built against v0.7.x **cannot**
+load on a gateway that only accepts an older version, and vice versa. The same
+v0.7.0 release also carries optional event push (`driver.Streamer`,
+`stream.*`), which is purely additive and keeps `APIVersion` unchanged. A
+mismatch is rejected at handshake time, never silently misinterpreted.
 
 **The SDK version does not participate in the compatibility decision** — only
 `APIVersion` does. Official releases pair a gateway version, a

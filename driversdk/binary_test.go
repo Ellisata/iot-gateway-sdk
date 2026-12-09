@@ -43,6 +43,8 @@ func sampleReply(n int) driversdk.ReadReply {
 			DataType:        "int16",
 			Kind:            driver.KindInt,
 			Quality:         driver.QualityGood,
+			// 每条都给非零时间，漏写这一维时 round-trip 才会红。
+			TimestampMS: 1_700_000_000_000 + int64(i),
 		}
 		switch i % 4 {
 		case 0: // 地址级：值空、坏子码
@@ -61,11 +63,11 @@ func sampleReply(n int) driversdk.ReadReply {
 //
 // v3 的载荷比 v4 每条记录多一个字符串字段（成因），而它最常见的取值是空串 ——
 // 在长度前缀编码下恰好只占 1 个字节。所以只要往合法载荷的**末尾**补一个 0x00，
-// 得到的就是一份"旧版写出来的、成因全为空"的字节流。它必须**有声地失败**：
-// 解码端的 Done() 会因尾随字节报错。
+// 得到的字节流就带有额外的尾随字节。它必须**有声地失败**：解码端的 Done()
+// 会因尾随字节报错。
 //
-// 这条是 APIVersion 3→4 在源码层面的守卫：谁把成因字段加回去（哪怕只加个空串），
-// 都会让它变红 —— 而它变红正是"新旧插件无法互相解读、必须整体重编"那句话的证据。
+// 这条也是 v5→v6 时间戳缺失的反向守卫的一部分：多一维/少一维都必须报错，
+// 绝不能静默解出零值。
 func TestBinaryRejectsLegacyPayloadWithCause(t *testing.T) {
 	reply := driversdk.ReadReply{Connected: true, Results: []driver.ReadResult{{
 		DeviceAddressID: "addr-1",
@@ -88,6 +90,91 @@ func TestBinaryRejectsLegacyPayloadWithCause(t *testing.T) {
 	legacy := append(append([]byte{}, enc...), 0x00)
 	if err := got.DecodeBinary(legacy); err == nil {
 		t.Fatal("带成因字段的旧格式载荷应解码失败，却成功了 —— Done() 没守住尾随字节？")
+	}
+}
+
+// TestBinaryRejectsLegacyPayloadWithoutTimestamp 是 APIVersion 5→6 的源码守卫：
+// v5 的 ReadReply 每条结果比 v6 少一个 TimestampMS varint。把合法载荷的
+// 最后一个字节（时间戳 0）拿掉，得到的正是 v5 载荷，解码必须失败而不是
+// 把缺失的维度当成 0 —— 否则网关会以为"源端时间未知"，静默回落到采集时刻。
+func TestBinaryRejectsLegacyPayloadWithoutTimestamp(t *testing.T) {
+	reply := driversdk.ReadReply{Connected: true, Results: []driver.ReadResult{{
+		DeviceAddressID: "addr-1",
+		Value:           "42",
+		DataType:        "int16",
+		Kind:            driver.KindInt,
+		Quality:         driver.QualityGood,
+		// 0 的 varint 编码就是单个 0x00，方便从末尾精确摘掉。
+		TimestampMS: 0,
+	}}}
+
+	enc := reply.EncodeBinary()
+	if len(enc) == 0 || enc[len(enc)-1] != 0x00 {
+		t.Fatalf("载荷末尾不是 TimestampMS=0 的 varint: % x", enc)
+	}
+	legacy := enc[:len(enc)-1]
+
+	var got driversdk.ReadReply
+	if err := got.DecodeBinary(legacy); err == nil {
+		t.Fatalf("v5 载荷（缺 TimestampMS）应解码失败，却解出了 %+v", got)
+	}
+}
+
+// TestStreamReplyBinaryRoundTrip 事件批次与 read 应答共用 encodeReadResult，
+// 因此同样要能逐字段往返；Closed 标志决定网关是否回落到轮询，不能丢。
+func TestStreamReplyBinaryRoundTrip(t *testing.T) {
+	reply := driversdk.StreamReply{
+		Closed: true,
+		Results: []driver.ReadResult{
+			{
+				DeviceAddressID: "a1",
+				Value:           "1.5",
+				DataType:        "float64",
+				Kind:            driver.KindFloat,
+				Quality:         driver.QualityGood,
+				TimestampMS:     1_700_000_000_123,
+			},
+			{
+				DeviceAddressID: "a2",
+				DataType:        "int16",
+				Kind:            driver.KindInt,
+				Quality:         driver.QualityBadComms,
+			},
+		},
+	}
+
+	var got driversdk.StreamReply
+	if err := got.DecodeBinary(reply.EncodeBinary()); err != nil {
+		t.Fatalf("DecodeBinary: %v", err)
+	}
+	if !got.Closed || len(got.Results) != len(reply.Results) {
+		t.Fatalf("Closed=%v 结果数=%d, want true/%d", got.Closed, len(got.Results), len(reply.Results))
+	}
+	for i := range reply.Results {
+		if got.Results[i] != reply.Results[i] {
+			t.Errorf("结果[%d] = %+v, want %+v", i, got.Results[i], reply.Results[i])
+		}
+	}
+}
+
+// TestStreamReplyRejectsMalformed 与 ReadReply 相同的边界：空体与尾随字节都要报错，
+// 不能把错位的数据带进采集记录。
+func TestStreamReplyRejectsMalformed(t *testing.T) {
+	valid := (driversdk.StreamReply{Results: sampleReply(2).Results}).EncodeBinary()
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{"空", nil},
+		{"尾随字节", append(append([]byte{}, valid...), 0x00)},
+		{"中途截断", valid[:len(valid)-2]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var r driversdk.StreamReply
+			if err := r.DecodeBinary(tc.body); err == nil {
+				t.Fatalf("畸形载荷应报错，却解出了 %+v", r)
+			}
+		})
 	}
 }
 
@@ -233,6 +320,7 @@ func TestEncodeBodyDispatch(t *testing.T) {
 	hot := []any{
 		driversdk.ReadParams{Session: 1},
 		driversdk.ReadReply{Connected: true},
+		driversdk.StreamReply{Closed: true},
 	}
 	for _, v := range hot {
 		_, codec, err := pluginwire.EncodeBody(v)

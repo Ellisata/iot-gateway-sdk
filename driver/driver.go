@@ -17,6 +17,12 @@ type ReadResult struct {
 	DataType        string `json:"dataType"`
 	Kind            string `json:"kind"`    // 数据类型类别（driver.KindXxx），由驱动从已解析类型填充
 	Quality         int    `json:"quality"` // 采集质量码（driver.QualityXxx：类别在高 2 位、成因在低 6 位）
+	// TimestampMS 源端时间（Unix 毫秒）。0 表示驱动没有时间信息，
+	// 网关按采集时刻落库（与旧驱动的行为一致）。
+	//
+	// 订阅类驱动（如 ROS 2 的 header.stamp）应填报文自带的时间；
+	// 采集器会把它写进 CollectedRecord.CollectedAt，时序通道逐条优先使用。
+	TimestampMS int64 `json:"timestampMs,omitempty"`
 }
 
 // Driver 协议驱动接口

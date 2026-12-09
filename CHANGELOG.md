@@ -7,6 +7,93 @@ All notable changes to the iot-gateway SDK are documented here, following
 each release, followed by English entries. The wire protocol has its own
 `APIVersion`; see the compatibility table in README.md.
 
+## [0.7.0] - 2026-12-09
+
+### 新增
+
+- `driver.ReadResult.TimestampMS`：源端采集时间（Unix 毫秒，0 = 驱动没有
+  时间信息）。订阅类驱动（如 ROS 2 的 `header.stamp`）用它上报报文自带时间，
+  网关采集器据此填充 `CollectedRecord.CollectedAt`，时序通道逐条优先使用；
+  0 保持旧行为，按时序批次落地时间入库。
+- read 应答的位置式二进制载荷新增该维度（`ReadReply` 每条结果末尾一个 varint）。
+- **可选事件推送能力 `driver.Streamer`**：驱动在 `Connect` 成功后可以返回
+  一个事件 channel，按点位推送变化值；首次事件必须是全量快照。网关在流健康时
+  跳过该设备的周期轮询，流断开/建立失败后自动回落到 `Read`。`Stream` 必须
+  尽快返回、与 `Read`/`Write` 并发安全，并在 ctx 取消或链路断开时关闭 channel。
+- `driversdk.Protocol.Streaming`：声明该协议支持事件推送；声明了就必须返回
+  实现 `driver.Streamer` 的工厂实例，否则 `Serve` 启动即失败。
+- 线协议新增 `stream.open` / `stream.next` / `stream.close`。网关用**长轮询**
+  拉事件（`stream.next` 最多等待 `WaitMS`），复用请求/应答信封，天然有背压。
+  `StreamReply` 走位置式二进制载荷，逐条结果与 `ReadReply` 共用编码函数。
+
+### 修复
+
+- **长轮询只摘除自己那条流**：`stream.next` 在 channel 关闭时改为按流身份清除
+  （`stopStreamIf`），避免旧流 handler 晚醒时把同一会话上新建的流一并取消。
+  该交错由新增回归 `TestStaleNextDoesNotCancelNewStream` 钉住。
+- **`Streamer` 契约补充**：事件 channel 容量至少为 1（建议 ≥2）。容量 0 会让
+  初始快照在 `Stream` 返回前阻塞（此时还没有消费者），或在非阻塞写法下被
+  静默丢弃。
+
+### 兼容性
+
+- 线协议 `APIVersion` **5 → 6**。`ReadReply` 是位置式二进制载荷，新旧两版
+  载荷无法互相解读，握手阶段即拒绝，因此所有官方插件必须随新 SDK 整体重编。
+- `Streaming` 与 `stream.*` 是**纯增量**能力：旧网关不会声明、也不会调用，
+  新网关 + 旧插件自动走轮询；它们不使 `APIVersion` 再次进位（保持 6）。
+- 不使用源端时间的驱动只需重新编译，行为不变：`TimestampMS` 为 0 时网关
+  仍按采集时刻落库。
+- 未实现 `Streamer` 的插件无需改动；声明了 `Streaming` 的插件必须实现它。
+
+### Added
+
+- `driver.ReadResult.TimestampMS`: source-side collection time in Unix
+  milliseconds (`0` = the driver has no timestamp). Subscription-style drivers
+  (for example ROS 2 `header.stamp`) report the message's own time; the gateway
+  collector maps it into `CollectedRecord.CollectedAt`, which time-series
+  channels prefer per record. `0` preserves the old behavior and falls back to
+  the batch's arrival time.
+- The positional binary read-reply payload gains this dimension (one varint at
+  the end of each result).
+- **Optional event push via `driver.Streamer`**: after a successful `Connect`,
+  a driver can return a channel that pushes changed point values; the first
+  event must be a full snapshot. The gateway skips periodic polling while the
+  stream is healthy and falls back to `Read` when it ends or fails to open.
+  `Stream` must return promptly, be safe alongside `Read`/`Write`, and close the
+  channel when its context is canceled or the link drops.
+- `driversdk.Protocol.Streaming` declares the capability; a protocol that
+  declares it must return a `driver.Streamer` from its factory or `Serve` fails
+  at startup.
+- New wire methods `stream.open` / `stream.next` / `stream.close`. The gateway
+  pulls events with **long polling** (`stream.next` waits up to `WaitMS`),
+  reusing the request/response envelope and getting natural backpressure.
+  `StreamReply` uses the positional binary payload and shares the per-result
+  encoder with `ReadReply`.
+
+### Fixed
+
+- **Long polling removes only its own stream**: `stream.next` now clears the
+  stream by identity (`stopStreamIf`) when its channel closes, so a stale
+  handler waking up late can no longer cancel a stream newly opened on the same
+  session. Pinned by `TestStaleNextDoesNotCancelNewStream`.
+- **`Streamer` contract clarified**: the event channel must have capacity at
+  least 1 (≥2 recommended). Capacity 0 either blocks the initial snapshot
+  before `Stream` returns (there is no consumer yet) or silently drops it under
+  a non-blocking write.
+
+### Compatibility
+
+- Wire `APIVersion` goes **5 → 6**. `ReadReply` is a positional binary payload,
+  so old and new payloads cannot decode each other and mismatches are rejected
+  at handshake time; every official plugin must be rebuilt with the new SDK.
+- `Streaming` and `stream.*` are **purely additive**: old gateways never
+  declare or call them, and a new gateway with an old plugin simply keeps
+  polling; they do not bump `APIVersion` again (it stays 6).
+- Drivers that do not report source timestamps only need a rebuild: with
+  `TimestampMS == 0` the gateway still stores records at collection time.
+- Plugins that do not implement `Streamer` need no changes; a plugin that
+  declares `Streaming` must implement it.
+
 ## [0.6.0] - 2026-11-24
 
 ### 新增

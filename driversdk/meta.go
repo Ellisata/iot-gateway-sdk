@@ -71,7 +71,12 @@ import (
 // 这个字段当成额外尾随字节并在 Done() 处报错 —— 因此必须整体重编，不能让
 // 旧插件带着"忽略未知字段"的假设静默按设备级配置解码（那会采出看似合理、
 // 实为错位排列的值）。帧魔数依旧保持 IGP2。
-const APIVersion = 5
+//
+// v5 → v6：read 应答的每条结果新增 TimestampMS（源端 Unix 毫秒时间，见
+// driver.ReadResult）。ReadReply 同样是位置式二进制载荷，旧插件的载荷少了
+// 这一维、新插件的载荷多了这一维，两侧都会在 Done() 处有声失败。网关依赖
+// 这一维把 ROS 2 header.stamp 等源端时间写进 CollectedRecord.CollectedAt。
+const APIVersion = 6
 
 // Meta 描述插件提供的协议。等价于进程内驱动在 init() 中所做的全部事情：
 // 驱动注册、类型注册、类型映射、协议配置表单。由 describe 一次性上报网关。
@@ -149,6 +154,16 @@ type Protocol struct {
 	// 这是**可选能力标记**：新网关 + 旧插件走 false 分支（不开放写），
 	// 旧网关 + 新插件忽略这个未知字段。因此它不递增 APIVersion。
 	Writable bool `json:"writable,omitempty"`
+
+	// Streaming 该协议是否支持事件推送（driver.Streamer）。
+	//
+	// true 时该协议的驱动工厂必须返回实现了 driver.Streamer 的实例，否则
+	// Serve 启动即失败。网关只对声明的协议建立长轮询；流健康时跳过该设备的
+	// 周期轮询，流断开或未声明时照常轮询。
+	//
+	// 同样是可选能力标记，不递增 APIVersion：旧网关不声明就不会调用，
+	// 旧网关 + 新插件忽略未知字段，新网关 + 旧插件走 false 的轮询路径。
+	Streaming bool `json:"streaming,omitempty"`
 
 	// Description 该协议的说明，写入 iot_protocol.description；
 	// 留空时回退到 Meta.Description。

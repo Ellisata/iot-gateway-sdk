@@ -65,7 +65,17 @@ const (
 	// 那台设备，因此插件侧会优先复用正在采集的那个会话（块与块之间释放锁），
 	// 串口独占的场景下这是唯一可行的路径。
 	MethodDiscoverPoints = "discoverPoints"
-	MethodShutdown       = "shutdown"
+
+	// —— 事件推送（Streamer）——
+	//
+	// 网关侧用**长轮询**拉事件，而不是插件主动反向推送：复用请求/应答信封，
+	// 天然有背压（网关不拉，插件侧缓冲满就丢），也不引入未经确认的反向事件帧。
+	// 三个方法都带会话；next 在插件侧最多等待 WaitMS，然后回一个空批次。
+	MethodStreamOpen  = "stream.open"
+	MethodStreamNext  = "stream.next"
+	MethodStreamClose = "stream.close"
+
+	MethodShutdown = "shutdown"
 
 	// —— 串口代理：插件 → 网关的反向请求 ——
 	//

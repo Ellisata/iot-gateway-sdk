@@ -4,6 +4,7 @@
 package driversdk_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -315,6 +316,213 @@ func TestConnectReadCloseLifecycle(t *testing.T) {
 func TestCloseUnknownSessionSucceeds(t *testing.T) {
 	c := newRPCClient(t, startServer(t, func() driver.Driver { return &stubDriver{} }, testMeta()))
 	c.callOK(pluginwire.MethodClose, driversdk.SessionParams{Session: 999}, nil)
+}
+
+// ==================== 事件推送 ====================
+
+// streamStubDriver 在 stubDriver 上补 Streamer。
+//
+// opened 把事件 channel 交给测试：测试既读驱动发出的初始快照，也向同一
+// channel 写后续事件，从而验证插件侧的 open/next/close 与 channel 关闭语义。
+type streamStubDriver struct {
+	*stubDriver
+	opened chan chan driver.StreamEvent
+}
+
+func newStreamStubDriver() *streamStubDriver {
+	return &streamStubDriver{
+		stubDriver: &stubDriver{},
+		opened:     make(chan chan driver.StreamEvent, 1),
+	}
+}
+
+func (d *streamStubDriver) Stream(ctx context.Context, addrs []driver.DeviceAddress) (<-chan driver.StreamEvent, error) {
+	out := make(chan driver.StreamEvent, 8)
+	initial := make([]driver.ReadResult, len(addrs))
+	for i, a := range addrs {
+		initial[i] = driver.ReadResult{
+			DeviceAddressID: a.ID,
+			Value:           "stream-v-" + a.Name,
+			DataType:        a.DataType,
+			Kind:            driver.KindInt,
+			Quality:         driver.QualityGood,
+			TimestampMS:     1_700_000_000_000,
+		}
+	}
+	out <- driver.StreamEvent{Results: initial}
+	go func() {
+		<-ctx.Done()
+		close(out)
+	}()
+	d.opened <- out
+	return out, nil
+}
+
+func TestStreamLifecycle(t *testing.T) {
+	sd := newStreamStubDriver()
+	meta := testMeta()
+	meta.Protocols[0].Streaming = true
+	c := newRPCClient(t, startServer(t, func() driver.Driver { return sd }, meta))
+
+	var cr driversdk.ConnectResult
+	c.callOK(pluginwire.MethodConnect, driversdk.ConnectParams{Protocol: testProtocol}, &cr)
+
+	addrs := []driversdk.WireAddr{
+		{ID: "a1", Name: "point1", DataType: "int16"},
+		{ID: "a2", Name: "point2", DataType: "int16"},
+	}
+	c.callOK(pluginwire.MethodStreamOpen, driversdk.StreamOpenParams{Session: cr.Session, Addrs: addrs}, nil)
+
+	var out chan driver.StreamEvent
+	select {
+	case out = <-sd.opened:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stream 未在 2s 内返回 channel")
+	}
+
+	var first driversdk.StreamReply
+	c.callOK(pluginwire.MethodStreamNext, driversdk.StreamNextParams{Session: cr.Session, WaitMS: 1000}, &first)
+	if first.Closed || len(first.Results) != len(addrs) {
+		t.Fatalf("首个事件 = %+v，期望未关闭的全量快照", first)
+	}
+	for i, r := range first.Results {
+		if r.DeviceAddressID != addrs[i].ID || r.TimestampMS != 1_700_000_000_000 {
+			t.Errorf("结果[%d] = %+v", i, r)
+		}
+	}
+
+	// 空事件必须被吞掉，不能让网关拿到空批次后立刻再发一次 next（忙轮询）。
+	out <- driver.StreamEvent{}
+	out <- driver.StreamEvent{Results: []driver.ReadResult{{
+		DeviceAddressID: "a1", Value: "7", DataType: "int16",
+		Kind: driver.KindInt, Quality: driver.QualityGood,
+	}}}
+	var second driversdk.StreamReply
+	c.callOK(pluginwire.MethodStreamNext, driversdk.StreamNextParams{Session: cr.Session, WaitMS: 1000}, &second)
+	if second.Closed || len(second.Results) != 1 || second.Results[0].Value != "7" {
+		t.Fatalf("第二个事件 = %+v", second)
+	}
+
+	c.callOK(pluginwire.MethodStreamClose, driversdk.SessionParams{Session: cr.Session}, nil)
+	var closed driversdk.StreamReply
+	c.callOK(pluginwire.MethodStreamNext, driversdk.StreamNextParams{Session: cr.Session, WaitMS: 100}, &closed)
+	if !closed.Closed {
+		t.Fatalf("close 之后应返回 Closed=true，实际 %+v", closed)
+	}
+
+	c.callOK(pluginwire.MethodClose, driversdk.SessionParams{Session: cr.Session}, nil)
+}
+
+// manualStreamDriver 每次 Stream 返回一个新的、由测试手动关闭的 channel。
+//
+// 它**刻意不响应 ctx 取消**，也不自动关闭 channel —— 用来确定性地构造
+// 「旧流 channel 晚于新流建立才关闭」这个交错。真实驱动的 close 是异步的
+// （见 ROS 2 的 run→close），同样可能落在新流登记之后。
+type manualStreamDriver struct {
+	*stubDriver
+
+	mu     sync.Mutex
+	opened []chan driver.StreamEvent
+}
+
+func (d *manualStreamDriver) Stream(context.Context, []driver.DeviceAddress) (<-chan driver.StreamEvent, error) {
+	ch := make(chan driver.StreamEvent, 8)
+	d.mu.Lock()
+	d.opened = append(d.opened, ch)
+	d.mu.Unlock()
+	return ch, nil
+}
+
+func (d *manualStreamDriver) at(i int) chan driver.StreamEvent {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.opened[i]
+}
+
+// TestStaleNextDoesNotCancelNewStream 钉住长轮询的流身份判定。
+//
+// 交错：next#900 阻塞在旧流 ch1 上 → stream.close 停掉旧流（但 ch1 由驱动
+// 异步关闭）→ stream.open 在同一会话上成功装入新流 ch2 → ch1 这时才关闭。
+// 旧 handler 醒来时**不得**把 ch2 一起取消 —— 否则新流的下一次 next 会被
+// 误报为 Closed，事件全部丢失。
+func TestStaleNextDoesNotCancelNewStream(t *testing.T) {
+	sd := &manualStreamDriver{stubDriver: &stubDriver{}}
+	meta := testMeta()
+	meta.Protocols[0].Streaming = true
+	c := newRPCClient(t, startServer(t, func() driver.Driver { return sd }, meta))
+
+	var cr driversdk.ConnectResult
+	c.callOK(pluginwire.MethodConnect, driversdk.ConnectParams{Protocol: testProtocol}, &cr)
+
+	addrs := []driversdk.WireAddr{{ID: "a1", Name: "p1", DataType: "int16"}}
+	c.callOK(pluginwire.MethodStreamOpen, driversdk.StreamOpenParams{Session: cr.Session, Addrs: addrs}, nil)
+	ch1 := sd.at(0)
+
+	// next#900 在 ch1 上长轮询，先不等它的应答（WaitMS 拉满，保证它还在等）。
+	c.send(900, pluginwire.MethodStreamNext, driversdk.StreamNextParams{Session: cr.Session, WaitMS: 5000})
+	time.Sleep(50 * time.Millisecond) // 让 handler 真正阻塞在 ch1 上
+
+	// 停旧流、在同一会话上开新流；此时 ch1 仍未关闭。
+	c.callOK(pluginwire.MethodStreamClose, driversdk.SessionParams{Session: cr.Session}, nil)
+	c.callOK(pluginwire.MethodStreamOpen, driversdk.StreamOpenParams{Session: cr.Session, Addrs: addrs}, nil)
+	ch2 := sd.at(1)
+
+	// ch1 现在才关闭：旧 handler 醒来，必须只摘除自己那条流。
+	close(ch1)
+	f := c.await(900)
+	if f.Error != nil {
+		t.Fatalf("旧 next 意外报错: %s", f.Error.Message)
+	}
+	var stale driversdk.StreamReply
+	if err := pluginwire.DecodeBody(f.Codec, f.Result, &stale); err != nil {
+		t.Fatalf("解码旧 next 应答: %v", err)
+	}
+	if !stale.Closed {
+		t.Fatalf("旧 next 对自己那条流应回 Closed=true，实际 %+v", stale)
+	}
+
+	// 新流必须仍然存活：投一条事件，next 应当拿到它而不是 Closed。
+	ch2 <- driver.StreamEvent{Results: []driver.ReadResult{{
+		DeviceAddressID: "a1", Value: "v", DataType: "int16", Kind: driver.KindInt, Quality: driver.QualityGood,
+	}}}
+	var reply driversdk.StreamReply
+	c.callOK(pluginwire.MethodStreamNext, driversdk.StreamNextParams{Session: cr.Session, WaitMS: 200}, &reply)
+	if reply.Closed {
+		t.Fatal("旧 next 把新建立的流取消了（流身份判定失效）")
+	}
+	if len(reply.Results) != 1 || reply.Results[0].Value != "v" {
+		t.Fatalf("新流事件丢失: %+v", reply)
+	}
+}
+
+// TestStreamRequiresDeclaration 未声明 Streaming 的协议不允许建立流 ——
+// 否则网关会跳过轮询，而插件侧从未准备推送。
+func TestStreamRequiresDeclaration(t *testing.T) {
+	sd := newStreamStubDriver()
+	c := newRPCClient(t, startServer(t, func() driver.Driver { return sd }, testMeta()))
+
+	var cr driversdk.ConnectResult
+	c.callOK(pluginwire.MethodConnect, driversdk.ConnectParams{Protocol: testProtocol}, &cr)
+
+	f := c.call(pluginwire.MethodStreamOpen, driversdk.StreamOpenParams{Session: cr.Session})
+	if f.Error == nil || !strings.Contains(f.Error.Message, "Streaming") {
+		t.Fatalf("未声明 Streaming 的协议应被拒绝，实际 %+v", f)
+	}
+	c.callOK(pluginwire.MethodClose, driversdk.SessionParams{Session: cr.Session}, nil)
+}
+
+// TestServeRejectsStreamingWithoutImplementation 声明能力与实现必须一致，
+// 否则网关会跳过轮询而插件永远不推送。
+func TestServeRejectsStreamingWithoutImplementation(t *testing.T) {
+	meta := testMeta()
+	meta.Protocols[0].Streaming = true
+	client, server := net.Pipe()
+	defer client.Close()
+	err := driversdk.ServeConn(server,
+		testFactories(func() driver.Driver { return &stubDriver{} }), meta, driversdk.Capabilities{})
+	if err == nil || !strings.Contains(err.Error(), "Streamer") {
+		t.Fatalf("err = %v，期望提到 driver.Streamer", err)
+	}
 }
 
 func TestReadUnknownSessionErrors(t *testing.T) {

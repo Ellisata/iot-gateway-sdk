@@ -90,7 +90,34 @@ type WriteReply struct {
 	Connected bool                 `json:"connected"`
 }
 
-// SessionParams 只需 session 的方法（isConnected / close）的参数。
+// StreamOpenParams 开始事件推送。
+//
+// Addrs 只在 open 时过线一次：流生命周期内点位集合不变，后续 next 只带会话。
+// 与 read 一样，网关只投影驱动真正读取的字段（见 WireAddr）。
+type StreamOpenParams struct {
+	Session uint64     `json:"session"`
+	Addrs   []WireAddr `json:"addrs"`
+}
+
+// StreamNextParams 拉取下一批事件。
+//
+// WaitMS 是插件侧的最长等待时间：没有事件时到点回一个空批次，使网关的
+// 长轮询能周期性地检查取消与进程状态，而不是无限挂起。
+type StreamNextParams struct {
+	Session uint64 `json:"session"`
+	WaitMS  int    `json:"waitMs"`
+}
+
+// StreamReply 一批事件。
+//
+// Closed=true 表示驱动的 Stream channel 已关闭（ctx 取消或链路断开），
+// 网关据此结束长轮询并回落到周期轮询。与 read 一样走位置式二进制载荷。
+type StreamReply struct {
+	Results []driver.ReadResult `json:"results"`
+	Closed  bool                `json:"closed,omitempty"`
+}
+
+// SessionParams 只需 session 的方法（isConnected / close / stream.close）的参数。
 type SessionParams struct {
 	Session uint64 `json:"session"`
 }

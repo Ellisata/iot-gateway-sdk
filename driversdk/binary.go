@@ -73,8 +73,8 @@ func (p *ReadParams) DecodeBinary(b []byte) error {
 }
 
 func (r ReadReply) EncodeBinary() []byte {
-	// 每条结果 4 个字符串 + 2 个 varint，估价 56 字节；估小了只是多几次扩容。
-	e := pluginwire.NewEncoder(16 + 56*len(r.Results))
+	// 每条结果 4 个字符串 + 3 个 varint，估价 64 字节；估小了只是多几次扩容。
+	e := pluginwire.NewEncoder(16 + 64*len(r.Results))
 	e.Bool(r.Connected)
 	e.Uvarint(uint64(len(r.Results)))
 	for i := range r.Results {
@@ -89,8 +89,8 @@ func (r *ReadReply) DecodeBinary(b []byte) error {
 	n := d.Uvarint()
 
 	// 同 ReadParams：预分配量取 n 与剩余字节能装下的条目数的较小者。
-	// 每条结果至少 5 个字节（4 个字符串各带 1 字节长度前缀 + 1 字节 quality）。
-	results := make([]driver.ReadResult, 0, int(min(n, uint64(d.Len()/5))))
+	// 每条结果至少 6 个字节（4 个字符串各带 1 字节长度前缀 + quality/timestamp 各 1 字节）。
+	results := make([]driver.ReadResult, 0, int(min(n, uint64(d.Len()/6))))
 	for i := uint64(0); i < n; i++ {
 		var res driver.ReadResult
 		res.DeviceAddressID = d.String()
@@ -98,6 +98,43 @@ func (r *ReadReply) DecodeBinary(b []byte) error {
 		res.DataType = d.String()
 		res.Kind = d.String()
 		res.Quality = int(d.Varint())
+		res.TimestampMS = d.Varint()
+		if d.Err() != nil {
+			return d.Done()
+		}
+		results = append(results, res)
+	}
+	r.Results = results
+	return d.Done()
+}
+
+// StreamReply 事件批次同样走二进制：ROS 2 状态流可达上百 Hz，每条结果的
+// 字段与 ReadReply 完全同构，复用 encodeReadResult 才能保证两边不漂移。
+func (r StreamReply) EncodeBinary() []byte {
+	e := pluginwire.NewEncoder(16 + 64*len(r.Results))
+	e.Bool(r.Closed)
+	e.Uvarint(uint64(len(r.Results)))
+	for i := range r.Results {
+		encodeReadResult(e, &r.Results[i])
+	}
+	return e.Bytes()
+}
+
+func (r *StreamReply) DecodeBinary(b []byte) error {
+	d := pluginwire.NewDecoder(b)
+	r.Closed = d.Bool()
+	n := d.Uvarint()
+
+	// 与 ReadReply 相同的长度炸弹防护：每条结果至少 6 字节。
+	results := make([]driver.ReadResult, 0, int(min(n, uint64(d.Len()/6))))
+	for i := uint64(0); i < n; i++ {
+		var res driver.ReadResult
+		res.DeviceAddressID = d.String()
+		res.Value = d.String()
+		res.DataType = d.String()
+		res.Kind = d.String()
+		res.Quality = int(d.Varint())
+		res.TimestampMS = d.Varint()
 		if d.Err() != nil {
 			return d.Done()
 		}
@@ -119,4 +156,7 @@ func encodeReadResult(e *pluginwire.Encoder, res *driver.ReadResult) {
 	e.String(res.DataType)
 	e.String(res.Kind)
 	e.Varint(int64(res.Quality))
+	// 源端时间（Unix 毫秒，0 = 未知）。位置式载荷，字段顺序必须与
+	// DecodeBinary 的读取顺序完全一致。
+	e.Varint(res.TimestampMS)
 }
