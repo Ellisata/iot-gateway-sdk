@@ -7,6 +7,42 @@ All notable changes to the iot-gateway SDK are documented here, following
 each release, followed by English entries. The wire protocol has its own
 `APIVersion`; see the compatibility table in README.md.
 
+## [0.7.1] - 2026-12-10
+
+### 新增
+
+- **质量子码 `driver.QualityBadStale`（4）**：表达"链路与源端看起来都没坏，
+  但该测点超过新鲜度窗口没有再产生新数据"。与 `QualityBadComms` 的分界是
+  **没有任何请求被拒绝**（订阅类协议里 publisher 只是静默），与
+  `QualityBadAddress` / `QualityBadParse` 的分界是无需改配置；下一条报文
+  到达即回到 Good。`driver.Streamer` 契约相应要求：源端静默时发出本码，
+  持续静默期间按窗口重复发出（点位质量报警按"连续失败 N 次"去抖），而不是
+  只在翻转边沿发一次 `QualityBadComms`。`QualityUsable` 对 4 返回 false。
+
+### 兼容性
+
+- 线协议 `APIVersion` 保持 6。新增子码是纯增量：未声明 `Streaming` 的插件
+  行为不变，声明的插件重新编译即可，无需改代码。
+
+### Added
+
+- **Quality subcode `driver.QualityBadStale` (4)**: the link and the source look
+  healthy, but the point has produced no new data for longer than its freshness
+  window. It differs from `QualityBadComms` in that **no request was rejected**
+  (a publisher is simply silent in pub/sub protocols), and from
+  `QualityBadAddress` / `QualityBadParse` in that no configuration change is
+  needed; the next message restores Good. The `driver.Streamer` contract now
+  asks implementations to emit this code while the source is silent and to
+  repeat it at the window cadence (point-quality alarms debounce on N
+  consecutive failures) instead of emitting a single `QualityBadComms` edge.
+  `QualityUsable` returns false for 4.
+
+### Compatibility
+
+- Wire `APIVersion` stays 6. The new subcode is purely additive: plugins that
+  do not declare `Streaming` behave identically, and those that do only need a
+  rebuild, no code changes.
+
 ## [0.7.0] - 2026-12-09
 
 ### 新增
@@ -25,13 +61,6 @@ each release, followed by English entries. The wire protocol has its own
 - 线协议新增 `stream.open` / `stream.next` / `stream.close`。网关用**长轮询**
   拉事件（`stream.next` 最多等待 `WaitMS`），复用请求/应答信封，天然有背压。
   `StreamReply` 走位置式二进制载荷，逐条结果与 `ReadReply` 共用编码函数。
-- **质量子码 `driver.QualityBadStale`（4）**：表达"链路与源端看起来都没坏，
-  但该测点超过新鲜度窗口没有再产生新数据"。与 `QualityBadComms` 的分界是
-  **没有任何请求被拒绝**（订阅类协议里 publisher 只是静默），与
-  `QualityBadAddress` / `QualityBadParse` 的分界是无需改配置；下一条报文
-  到达即回到 Good。`driver.Streamer` 契约相应要求：源端静默时发出本码，
-  持续静默期间按窗口重复发出（点位质量报警按"连续失败 N 次"去抖），而不是
-  只在翻转边沿发一次 `QualityBadComms`。`QualityUsable` 对 4 返回 false。
 
 ### 修复
 
@@ -76,16 +105,6 @@ each release, followed by English entries. The wire protocol has its own
   reusing the request/response envelope and getting natural backpressure.
   `StreamReply` uses the positional binary payload and shares the per-result
   encoder with `ReadReply`.
-- **Quality subcode `driver.QualityBadStale` (4)**: the link and the source look
-  healthy, but the point has produced no new data for longer than its freshness
-  window. It differs from `QualityBadComms` in that **no request was rejected**
-  (a publisher is simply silent in pub/sub protocols), and from
-  `QualityBadAddress` / `QualityBadParse` in that no configuration change is
-  needed; the next message restores Good. The `driver.Streamer` contract now
-  asks implementations to emit this code while the source is silent and to
-  repeat it at the window cadence (point-quality alarms debounce on N
-  consecutive failures) instead of emitting a single `QualityBadComms` edge.
-  `QualityUsable` returns false for 4.
 
 ### Fixed
 
