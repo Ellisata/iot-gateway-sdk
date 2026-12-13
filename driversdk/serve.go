@@ -350,6 +350,10 @@ type server struct {
 	// 防止网关对未声明能力的协议建立长轮询。
 	streamingProtocols map[string]bool
 
+	// actionProtocols 声明了 Actions 的协议。action.* 只对这些协议开放，
+	// 防止网关对未声明能力的协议提交长任务。
+	actionProtocols map[string]bool
+
 	// wmu 串行化整帧写入，避免多个应答字节交错。**正向应答与反向请求共用它**：
 	// 串口代理的 serial.* 请求由插件发出，与网关请求的应答走同一条管道。
 	wmu sync.Mutex
@@ -412,6 +416,20 @@ func serve(r io.Reader, w io.Writer, closer io.Closer, factories Factories, meta
 			return fmt.Errorf("driversdk: 协议 %q 声明了 Streaming 但驱动未实现 driver.Streamer", p.Name)
 		}
 		streamingProtocols[p.Name] = true
+	}
+
+	// 声明了 Actions 的协议必须返回实现了 driver.Actioner 的实例。
+	// 否则网关会开放"提交动作"接口，每次提交都在插件里报"不支持"。
+	actionProtocols := make(map[string]bool)
+	for _, p := range meta.Protocols {
+		if !p.Actions {
+			continue
+		}
+		drv := factories[p.Name]()
+		if _, ok := drv.(driver.Actioner); !ok {
+			return fmt.Errorf("driversdk: 协议 %q 声明了 Actions 但驱动未实现 driver.Actioner", p.Name)
+		}
+		actionProtocols[p.Name] = true
 	}
 
 	// 声明了串口代理的协议必须返回实现了 driver.SerialTransportProvider 的实例：
@@ -489,6 +507,7 @@ func serve(r io.Reader, w io.Writer, closer io.Closer, factories Factories, meta
 		serialProtocols:    serialProtocols,
 		writableProtocols:  writableProtocols,
 		streamingProtocols: streamingProtocols,
+		actionProtocols:    actionProtocols,
 		hostPending:        make(map[uint64]chan pluginwire.Frame),
 		sessions:           make(map[uint64]*session),
 		done:               make(chan struct{}),
@@ -773,6 +792,15 @@ func (s *server) handle(f pluginwire.Frame) {
 
 	case pluginwire.MethodWrite:
 		s.handleWrite(f)
+
+	case pluginwire.MethodActionSend:
+		s.handleActionSend(f)
+
+	case pluginwire.MethodActionCancel:
+		s.handleActionCancel(f)
+
+	case pluginwire.MethodActionStatus:
+		s.handleActionStatus(f)
 
 	case pluginwire.MethodIsConnected:
 		var p SessionParams
@@ -1483,6 +1511,151 @@ func (s *server) handleWrite(f pluginwire.Frame) {
 // writeOutcome Write 这一次调用在会话锁内得到的结果。
 type writeOutcome struct {
 	results   []driver.WriteResult
+	connected bool
+	closed    bool
+}
+
+// handleActionSend 处理一次动作提交。
+//
+// 与 Write 共用同一个会话锁：提交动作要在同一条连接上发协议帧，不能与
+// 在途 Read 交错。SendAction 只等"接受/拒绝"，不阻塞到执行完成；执行进度
+// 由 action.status 查询。
+func (s *server) handleActionSend(f pluginwire.Frame) {
+	var p ActionSendParams
+	if !s.decode(f, &p) {
+		return
+	}
+	sess, ok := s.getSession(p.Session)
+	if !ok {
+		s.reply(f.ID, nil, &pluginwire.RemoteError{Message: fmt.Sprintf("unknown session %d", p.Session)})
+		return
+	}
+	if !s.actionProtocols[sess.protocol] {
+		s.reply(f.ID, nil, &pluginwire.RemoteError{
+			Message: fmt.Sprintf("protocol %q does not declare Actions", sess.protocol),
+		})
+		return
+	}
+
+	out, callErr := sessionCall(sess, func() (actionSendOutcome, error) {
+		if sess.closed {
+			return actionSendOutcome{closed: true}, nil
+		}
+		a, ok := sess.drv.(driver.Actioner)
+		if !ok {
+			// 启动期已校验过；走到这里说明工厂返回的实例类型与声明不一致。
+			return actionSendOutcome{connected: sess.drv.IsConnected()},
+				fmt.Errorf("protocol %q driver does not implement driver.Actioner", sess.protocol)
+		}
+		handle, err := a.SendAction(p.Request)
+		return actionSendOutcome{handle: handle, connected: sess.drv.IsConnected()}, err
+	})
+
+	if out.closed {
+		s.reply(f.ID, nil, &pluginwire.RemoteError{Message: fmt.Sprintf("session %d closed", p.Session)})
+		return
+	}
+	s.reply(f.ID, ActionSendReply{Handle: out.handle, Connected: out.connected}, pluginwire.NewRemoteError(callErr))
+}
+
+type actionSendOutcome struct {
+	handle    driver.ActionHandle
+	connected bool
+	closed    bool
+}
+
+// handleActionCancel 处理一次动作取消请求。
+//
+// 取消是幂等的：goal 已结束或不存在时驱动应返回 nil；只有链路级失败才回 error。
+func (s *server) handleActionCancel(f pluginwire.Frame) {
+	var p ActionCancelParams
+	if !s.decode(f, &p) {
+		return
+	}
+	sess, ok := s.getSession(p.Session)
+	if !ok {
+		s.reply(f.ID, nil, &pluginwire.RemoteError{Message: fmt.Sprintf("unknown session %d", p.Session)})
+		return
+	}
+	if !s.actionProtocols[sess.protocol] {
+		s.reply(f.ID, nil, &pluginwire.RemoteError{
+			Message: fmt.Sprintf("protocol %q does not declare Actions", sess.protocol),
+		})
+		return
+	}
+
+	out, callErr := sessionCall(sess, func() (actionCancelOutcome, error) {
+		if sess.closed {
+			return actionCancelOutcome{closed: true}, nil
+		}
+		a, ok := sess.drv.(driver.Actioner)
+		if !ok {
+			return actionCancelOutcome{connected: sess.drv.IsConnected()},
+				fmt.Errorf("protocol %q driver does not implement driver.Actioner", sess.protocol)
+		}
+		return actionCancelOutcome{connected: sess.drv.IsConnected()}, a.CancelAction(p.Ref)
+	})
+
+	if out.closed {
+		s.reply(f.ID, nil, &pluginwire.RemoteError{Message: fmt.Sprintf("session %d closed", p.Session)})
+		return
+	}
+	s.reply(f.ID, ActionCancelReply{Connected: out.connected}, pluginwire.NewRemoteError(callErr))
+}
+
+type actionCancelOutcome struct {
+	connected bool
+	closed    bool
+}
+
+// handleActionStatus 处理动作状态查询。
+//
+// 批量：一次 RPC 取齐一台设备上所有在跟踪的 goal。返回结果必须与 Refs 等长
+// 且同序，否则报错 —— 错位会把 A 任务的状态记到 B 任务上，且不会有任何
+// 单点报错。
+func (s *server) handleActionStatus(f pluginwire.Frame) {
+	var p ActionStatusParams
+	if !s.decode(f, &p) {
+		return
+	}
+	sess, ok := s.getSession(p.Session)
+	if !ok {
+		s.reply(f.ID, nil, &pluginwire.RemoteError{Message: fmt.Sprintf("unknown session %d", p.Session)})
+		return
+	}
+	if !s.actionProtocols[sess.protocol] {
+		s.reply(f.ID, nil, &pluginwire.RemoteError{
+			Message: fmt.Sprintf("protocol %q does not declare Actions", sess.protocol),
+		})
+		return
+	}
+
+	out, callErr := sessionCall(sess, func() (actionStatusOutcome, error) {
+		if sess.closed {
+			return actionStatusOutcome{closed: true}, nil
+		}
+		a, ok := sess.drv.(driver.Actioner)
+		if !ok {
+			return actionStatusOutcome{connected: sess.drv.IsConnected()},
+				fmt.Errorf("protocol %q driver does not implement driver.Actioner", sess.protocol)
+		}
+		statuses, err := a.ActionStatus(p.Refs)
+		if err == nil && len(statuses) != len(p.Refs) {
+			return actionStatusOutcome{statuses: statuses, connected: sess.drv.IsConnected()},
+				fmt.Errorf("driver returned %d action statuses for %d refs", len(statuses), len(p.Refs))
+		}
+		return actionStatusOutcome{statuses: statuses, connected: sess.drv.IsConnected()}, err
+	})
+
+	if out.closed {
+		s.reply(f.ID, nil, &pluginwire.RemoteError{Message: fmt.Sprintf("session %d closed", p.Session)})
+		return
+	}
+	s.reply(f.ID, ActionStatusReply{Statuses: out.statuses, Connected: out.connected}, pluginwire.NewRemoteError(callErr))
+}
+
+type actionStatusOutcome struct {
+	statuses  []driver.ActionStatus
 	connected bool
 	closed    bool
 }

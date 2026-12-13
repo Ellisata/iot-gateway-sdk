@@ -76,6 +76,10 @@ import (
 // driver.ReadResult）。ReadReply 同样是位置式二进制载荷，旧插件的载荷少了
 // 这一维、新插件的载荷多了这一维，两侧都会在 Done() 处有声失败。网关依赖
 // 这一维把 ROS 2 header.stamp 等源端时间写进 CollectedRecord.CollectedAt。
+//
+// SDK v0.8.0 的可选长任务能力（driver.Actioner、action.*）是纯增量：
+// Meta 新字段 + 新方法，旧网关不声明就不会调用，旧插件不实现就不会被包装，
+// 因此**不递增 APIVersion**（与 Streaming / Writable 同一取舍）。
 const APIVersion = 6
 
 // Meta 描述插件提供的协议。等价于进程内驱动在 init() 中所做的全部事情：
@@ -164,6 +168,16 @@ type Protocol struct {
 	// 同样是可选能力标记，不递增 APIVersion：旧网关不声明就不会调用，
 	// 旧网关 + 新插件忽略未知字段，新网关 + 旧插件走 false 的轮询路径。
 	Streaming bool `json:"streaming,omitempty"`
+
+	// Actions 该协议是否支持长任务/动作（driver.Actioner）。
+	//
+	// true 时该协议的驱动工厂必须返回实现了 driver.Actioner 的实例，否则
+	// Serve 启动即失败。网关只对声明的协议开放"提交/取消/查询动作"接口；
+	// 具体动作名与 goal 形状由驱动配置决定，网关只透传。
+	//
+	// 同样是可选能力标记，不递增 APIVersion：旧网关不声明就不会调用，
+	// 旧网关 + 新插件忽略未知字段，新网关 + 旧插件走 false 的"动作不支持"分支。
+	Actions bool `json:"actions,omitempty"`
 
 	// Description 该协议的说明，写入 iot_protocol.description；
 	// 留空时回退到 Meta.Description。

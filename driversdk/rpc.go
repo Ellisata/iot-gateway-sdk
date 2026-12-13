@@ -117,6 +117,51 @@ type StreamReply struct {
 	Closed  bool                `json:"closed,omitempty"`
 }
 
+// ActionSendParams action.send 请求参数。
+//
+// 与 write 一样**带会话**：动作必须复用正在采集的那条连接（串口独占、
+// 厂商 SDK 单连接都要求如此）。
+type ActionSendParams struct {
+	Session uint64               `json:"session"`
+	Request driver.ActionRequest `json:"request"`
+}
+
+// ActionSendReply action.send 应答。
+//
+// Connected 与 ReadReply/WriteReply 同义：**成功与驱动报错两种情况下都必须填**。
+type ActionSendReply struct {
+	Handle    driver.ActionHandle `json:"handle"`
+	Connected bool                `json:"connected"`
+}
+
+// ActionCancelParams action.cancel 请求参数。
+type ActionCancelParams struct {
+	Session uint64           `json:"session"`
+	Ref     driver.ActionRef `json:"ref"`
+}
+
+// ActionCancelReply action.cancel 应答。
+type ActionCancelReply struct {
+	Connected bool `json:"connected"`
+}
+
+// ActionStatusParams action.status 请求参数。
+//
+// 一次可以查询多个 goal：网关侧任务引擎按设备聚合后在一次 RPC 里取齐，
+// 避免每个任务一次往返。
+type ActionStatusParams struct {
+	Session uint64             `json:"session"`
+	Refs    []driver.ActionRef `json:"refs"`
+}
+
+// ActionStatusReply action.status 应答。
+//
+// Statuses 必须与 Refs 等长且同序；不认识的 goal 由驱动填 State=UNKNOWN。
+type ActionStatusReply struct {
+	Statuses  []driver.ActionStatus `json:"statuses"`
+	Connected bool                  `json:"connected"`
+}
+
 // SessionParams 只需 session 的方法（isConnected / close / stream.close）的参数。
 type SessionParams struct {
 	Session uint64 `json:"session"`
