@@ -27,10 +27,17 @@ const (
 	ActionStateAborted   = "ABORTED"
 	// ActionStateTimeout 驱动自己的结果超时（驱动配置的 resultTimeout，
 	// 与网关任务超时相互独立）。任务引擎映射为 TIMEOUT。
+	//
+	// 它是**驱动本地观察**，不等于设备侧终态：驱动应继续接受该 goal 的后续
+	// 状态更新，并允许用 GoalID 取消此时可能仍在执行的作业。
 	ActionStateTimeout = "TIMEOUT"
 )
 
-// IsTerminalActionState 报告该状态是否已经结束（不会再变化）。
+// IsTerminalActionState 报告该状态是否可以让上层任务落终态。
+//
+// TIMEOUT 算在这里，但它只是**驱动本地观察**：设备侧作业可能仍在执行、
+// 后续状态仍可能变化。需要判断“设备不会再变化”的驱动，应只看
+// Succeeded / Canceled / Aborted。
 func IsTerminalActionState(state string) bool {
 	switch state {
 	case ActionStateSucceeded, ActionStateCanceled, ActionStateAborted, ActionStateTimeout:
@@ -64,6 +71,11 @@ type ActionHandle struct {
 	Name string `json:"name"`
 	// GoalID 驱动/设备分配的 goal 标识。后续 CancelAction / ActionStatus
 	// 都靠它定位这一个 goal，必须稳定且可跨 RPC 传递。
+	//
+	// SendAction 返回 error（提交是否到达设备未知）时，驱动只要已经生成
+	// goal 标识就必须填这里。调用方据此仍可查询/取消，避免一次链路超时
+	// 把可能已经在执行的作业变成孤儿；驱动应保留该标识至少到能给出确定
+	// 状态（或超过自身保留期）为止。
 	GoalID string `json:"goalId"`
 	// Accepted 动作是否被设备接受。
 	//
@@ -99,6 +111,13 @@ type ActionStatus struct {
 	FeedbackJSON string `json:"feedbackJson,omitempty"`
 	// ResultJSON 终态结果（可为空）。非终态时驱动可以不填。
 	ResultJSON string `json:"resultJson,omitempty"`
+	// ResultPending 终态已到达、但结果还在异步获取中。
+	//
+	// 驱动在自己的接收协程里看到终态后往往要另起一次 get_result 调用，
+	// 这期间 ResultJSON 可能为空。置 true 让任务引擎继续轮询，不要把
+	// "结果还没到"当成"结果为空"并立即落终态。老驱动不填（零值 false），
+	// 行为与以前一致。
+	ResultPending bool `json:"resultPending,omitempty"`
 	// Message 错误/取消原因或补充说明。
 	Message string `json:"message,omitempty"`
 	// UpdatedAtMS 最近一次状态迁移时刻（Unix 毫秒）。0 表示驱动不提供。
@@ -116,9 +135,12 @@ type ActionStatus struct {
 //   - SendAction 只等待"接受/拒绝"，**不得阻塞到执行完成**。接受进
 //     ActionHandle.Accepted，拒绝同时填 Message；只有链路/会话级失败才返回
 //     error。返回 error 时调用方必须把这次提交视为"状态未知"，不得自动重试。
-//   - CancelAction 是**幂等**的：goal 已经结束或本就不存在时返回 nil。
-//     只有链路级失败才返回 error。取消是"请求"而不是"保证"——设备可能拒绝
-//     或忽略，调用方以 ActionStatus 的终态为准。
+//     驱动若已经生成 goal 标识，必须把它放进 ActionHandle.GoalID，使调用方
+//     之后仍能 ActionStatus / CancelAction（见该字段注释）。
+//   - CancelAction 是**幂等**的：goal 已经结束、本就不存在或 GoalID 为空时
+//     返回 nil。链路级失败，或设备/服务端明确拒绝取消时返回 error —— 后者
+//     表示取消请求可能未被接受，调用方仍应以 ActionStatus 的终态为准。
+//     取消是"请求"而不是"保证"。
 //   - ActionStatus 必须返回与 refs 等长、同序的结果；不认识的 goal 填
 //     State=UNKNOWN 而不是 error。只有链路级失败才返回 error。
 //   - 实现必须在网关重启后（插件进程未重启）仍能回答已有 goal 的状态；

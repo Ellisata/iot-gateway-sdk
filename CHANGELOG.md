@@ -7,7 +7,7 @@ All notable changes to the iot-gateway SDK are documented here, following
 each release, followed by English entries. The wire protocol has its own
 `APIVersion`; see the compatibility table in README.md.
 
-## [Unreleased]
+## [0.8.0] - 2026-12-14
 
 ### 新增
 
