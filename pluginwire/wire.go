@@ -75,6 +75,18 @@ const (
 	MethodStreamNext  = "stream.next"
 	MethodStreamClose = "stream.close"
 
+	// —— 长任务/动作（driver.Actioner）——
+	//
+	// 与 read/write 一样**带会话**：动作必须复用正在采集的那条连接。
+	// 三个方法都是冷路径（一次任务一条消息），保持 JSON 编码；status 可以
+	// 一次查询多个 goal，返回值按请求顺序对齐。
+	//
+	// 能力由 Meta.Protocols[].Actions 声明；未声明的协议即使驱动内部实现了
+	// driver.Actioner 也不得被调用（见 driversdk.handleActionSend）。
+	MethodActionSend   = "action.send"
+	MethodActionCancel = "action.cancel"
+	MethodActionStatus = "action.status"
+
 	MethodShutdown = "shutdown"
 
 	// —— 串口代理：插件 → 网关的反向请求 ——

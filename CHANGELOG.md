@@ -7,6 +7,40 @@ All notable changes to the iot-gateway SDK are documented here, following
 each release, followed by English entries. The wire protocol has its own
 `APIVersion`; see the compatibility table in README.md.
 
+## [0.8.0] - 2026-12-14
+
+### 新增
+
+- **可选长任务/动作能力 `driver.Actioner`**：驱动可实现
+  `SendAction` / `CancelAction` / `ActionStatus`，表达"提交一个作业、按
+  goal id 查询进度与结果、按 goal id 取消"的语义。`SendAction` 只等待设备
+  接受/拒绝（`ActionHandle.Accepted=false` + `Message` 表示已知失败），
+  只有链路级失败才返回 error；`CancelAction` 幂等；`ActionStatus` 必须按
+  请求顺序返回等长结果，不认识的 goal 填 `UNKNOWN`。
+- `driversdk.Protocol.Actions`：声明协议支持动作；声明了就必须返回实现
+  `driver.Actioner` 的工厂实例，否则 `Serve` 启动即失败。可选能力标记，
+  不递增 `APIVersion`。
+- 线协议新增 `action.send` / `action.cancel` / `action.status`（带会话，
+  复用采集连接；冷路径保持 JSON）。
+- 网关侧任务引擎可直接提交/取消/轮询 goal，不再需要把动作伪装成点位。
+
+### Added
+
+- **Optional long-running action capability `driver.Actioner`**: drivers can
+  implement `SendAction` / `CancelAction` / `ActionStatus` to submit a job,
+  query progress/result by goal id, and cancel by goal id. `SendAction` only
+  waits for acceptance/rejection (`ActionHandle.Accepted=false` plus
+  `Message` is a known failure); only link-level failures return an error.
+  `CancelAction` is idempotent; `ActionStatus` returns one result per ref in
+  request order and reports unknown goals as `UNKNOWN`.
+- `driversdk.Protocol.Actions` declares the capability; the factory must
+  return a `driver.Actioner` or `Serve` fails at startup. This is an optional
+  capability flag and does not bump `APIVersion`.
+- New wire methods `action.send` / `action.cancel` / `action.status`
+  (session-bound, JSON on the cold path).
+- Gateway task engines can submit/cancel/poll goals directly instead of
+  modelling actions as writable points.
+
 ## [0.7.1] - 2026-12-10
 
 ### 新增
