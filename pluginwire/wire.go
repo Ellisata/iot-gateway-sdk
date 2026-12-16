@@ -65,6 +65,11 @@ const (
 	// 那台设备，因此插件侧会优先复用正在采集的那个会话（块与块之间释放锁），
 	// 串口独占的场景下这是唯一可行的路径。
 	MethodDiscoverPoints = "discoverPoints"
+	// MethodListTopics 表单元数据查询：按协议当前连接配置读取设备上已有的
+	// 条目列表（ROS 2 的 topic）。**无会话、无扫描任务** —— 纯函数式的一次
+	// 请求-应答，调用方永远不会为它调 Close；只有 Meta 里声明了 TopicList 的
+	// 协议才会被派发（见 driversdk.handleListTopics）。冷路径保持 JSON 编码。
+	MethodListTopics = "listTopics"
 
 	// —— 事件推送（Streamer）——
 	//

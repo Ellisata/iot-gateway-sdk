@@ -80,6 +80,10 @@ import (
 // SDK v0.8.0 的可选长任务能力（driver.Actioner、action.*）是纯增量：
 // Meta 新字段 + 新方法，旧网关不声明就不会调用，旧插件不实现就不会被包装，
 // 因此**不递增 APIVersion**（与 Streaming / Writable 同一取舍）。
+//
+// SDK v0.9.0 的表单辅助能力（Protocol.TopicList、listTopics）同理：只有
+// 声明了 TopicList 的协议才会被网关派发 listTopics，旧插件没有声明、旧网关
+// 不会调用，属纯增量，**不递增 APIVersion**。
 const APIVersion = 6
 
 // Meta 描述插件提供的协议。等价于进程内驱动在 init() 中所做的全部事情：
@@ -216,6 +220,17 @@ type Protocol struct {
 	// **一台已存在的设备**，串口设备同样有"它有哪些点位"这个问题，
 	// 且串口恰恰是会话复用最重要的场景。详见 specs/point-discovery.md。
 	PointDiscovery *driver.PointDiscoverySpec `json:"pointDiscovery,omitempty"`
+
+	// TopicList 该协议的**读取条目列表**能力（表单辅助：从设备拉取现有 topic /
+	// 条目，回填表单里的文本框）。nil = 不支持，设备配置表单不显示对应按钮。
+	//
+	// 声明了它就必须在 Capabilities.TopicListers 里给出对应实现，否则启动即失败。
+	//
+	// 与 Discovery / PointDiscovery 不同，它**不是扫描任务**：无会话、无部分
+	// 结果、不涉及串口复用；也正因如此，**串口协议允许声明它**（输入是协议自己的
+	// 连接配置，不依赖 host/port 的目标模型）。详见 driver/topicList.go 与
+	// specs/topic-list.md。
+	TopicList *driver.TopicListSpec `json:"topicList,omitempty"`
 }
 
 // Describe 返回该协议写入 iot_protocol.description 的文本。
@@ -328,6 +343,35 @@ func (m Meta) Validate() error {
 		if err := validatePointDiscovery(p, m.TypeMap); err != nil {
 			return err
 		}
+		if err := validateTopicList(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// 条目列表查询的预算取值区间（毫秒）。与另两项扫描能力同一个取值区间：
+// 下界 500ms 连一次建连都跑不完；上界 30s 是网关侧超时的天然上界。
+const (
+	topicListBudgetFloor   = 500
+	topicListBudgetCeiling = 30000
+)
+
+// validateTopicList 校验一个协议的条目列表能力声明。
+//
+// 与 validateDiscovery 分开写：那条的"串口协议不得声明"只针对 Discovery 的
+// host/port 目标模型，本能力**允许**串口声明（见 Protocol.TopicList 注释）。
+func validateTopicList(p Protocol) error {
+	d := p.TopicList
+	if d == nil {
+		return nil
+	}
+	if strings.TrimSpace(d.Title) == "" {
+		return fmt.Errorf("driversdk: 协议 %q 声明了 TopicList 但 Title 为空", p.Name)
+	}
+	if d.MaxBudgetMs < topicListBudgetFloor || d.MaxBudgetMs > topicListBudgetCeiling {
+		return fmt.Errorf("driversdk: 协议 %q 的 TopicList.MaxBudgetMs = %d，应在 [%d,%d]（毫秒）",
+			p.Name, d.MaxBudgetMs, topicListBudgetFloor, topicListBudgetCeiling)
 	}
 	return nil
 }

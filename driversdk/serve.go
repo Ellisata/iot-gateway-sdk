@@ -159,19 +159,61 @@ type FindPointsFunc func(req FindPointsRequest) (*driver.PointScanResult, error)
 // Meta 里声明了 PointDiscovery 的协议**必须**在这里有对应项，否则 Serve 启动即失败。
 type PointFinders map[string]FindPointsFunc
 
+// ListTopicsRequest 一次条目列表查询的全部输入。
+//
+// 与 ProbeRequest / FindPointsRequest 的关键差异：**没有目标 IP，也没有会话**，
+// 只有表单当前的协议配置。它不是扫描任务，只读连接相关字段即可，不要求配置
+// 完整合法（topics 等字段可能还空着）。
+type ListTopicsRequest struct {
+	// Protocol 目标协议名（= Meta.Protocols[].Name）。
+	Protocol string
+
+	// ProtocolJSON 表单当前的协议配置原文（尚未保存，可能不完整）。
+	ProtocolJSON string
+
+	// Budget 本次查询必须返回的时间上限，取「本协议声明的 MaxBudgetMs」与
+	// 「网关请求值」的较小者。
+	Budget time.Duration
+
+	// Deadline 本次查询的绝对截止时刻，等于调用时刻 + Budget。与 Budget 是
+	// 同一件事的两种形态，给出来方便实现从剩余时间里夹单次拨号/调用超时。
+	Deadline time.Time
+}
+
+// ListTopicsFunc 读取设备上已有的条目列表（表单辅助）。契约：
+//
+//  1. **必须在 req.Budget 内返回**。超预算会撞网关侧的 RPC 超时并累积卡死计数。
+//  2. **空列表是成功**（设备上当前没有条目），不是错误。
+//  3. error 用于"这次查询没法进行"（连接字段缺失/非法、设备不可达、元数据
+//     服务调用失败），由网关原文展示给用户 —— 用户是主动点了按钮的，不能像
+//     probe 那样把失败静默成"没扫到"。
+//  4. **不得依赖完整合法的设备配置**：只读连接字段，不得因为 topics 为空或
+//     写坏而拒绝。
+//  5. **不得分配会话、不得持有跨调用资源**。
+//  6. panic 会被 handle 的 recover 兜住并降级成一次 RPC 错误。
+type ListTopicsFunc func(req ListTopicsRequest) (*driver.TopicListResult, error)
+
+// TopicListers 协议名 → lister。键必须与 Meta.Protocols[].Name 一致。
+//
+// Meta 里声明了 TopicList 的协议**必须**在这里有对应项，否则 Serve 启动即失败；
+// 未声明却放进来的 lister 永远不会被调用，只会有一条 WARN。
+type TopicListers map[string]ListTopicsFunc
+
 // Capabilities 插件声明实现的能力实现。
 //
-// 刻意用结构体而不是「再加一个裸参数」：第三种能力（原生枚举）已在
-// FindPointsRequest.Session 的注释里预告过，而 Main/Serve/ServeConn 是本套件
-// 对外的三个入口 —— 每加一种能力就把改动重复三遍，且现有 25 处调用点
-// （9 个插件 main + 16 处测试）都要再动一次。字段零值即"没有这个能力"，
-// 与 Meta 里对应的声明为 nil 是一回事，二者必须一致。
+// 刻意用结构体而不是「再加一个裸参数」：能力种类会继续增加（扫描发现、
+// 点位扫描、条目列表……），而 Main/Serve/ServeConn 是本套件对外的三个入口 ——
+// 每加一种能力就把改动重复三遍，且现有全部调用点（插件 main + 测试）都要再动
+// 一次。字段零值即"没有这个能力"，与 Meta 里对应的声明为 nil 是一回事，二者必须一致。
 type Capabilities struct {
 	// Probers 局域网设备扫描探测（Meta.Protocols[].Discovery）。
 	Probers Probers
 
 	// PointFinders 点位范围扫描（Meta.Protocols[].PointDiscovery）。
 	PointFinders PointFinders
+
+	// TopicListers 条目列表查询（Meta.Protocols[].TopicList，表单辅助）。
+	TopicListers TopicListers
 }
 
 // Main 是 main() 的便捷封装：Serve 返回错误时打印到 stderr 并 os.Exit(1)。
@@ -320,13 +362,14 @@ func (sess *session) stopStreamIf(ch <-chan driver.StreamEvent) {
 
 // server 插件侧的 RPC 服务端。
 type server struct {
-	r         io.Reader
-	w         io.Writer
-	closer    io.Closer
-	factories Factories
-	probers   Probers
-	finders   PointFinders
-	meta      Meta
+	r            io.Reader
+	w            io.Writer
+	closer       io.Closer
+	factories    Factories
+	probers      Probers
+	finders      PointFinders
+	topicListers TopicListers
+	meta         Meta
 
 	// probeBudgets 协议名 → 该协议声明的单目标探测预算。
 	// 在 serve() 的启动校验里预计算，避免每次 probe 请求都扫一遍 Meta.Protocols。
@@ -334,6 +377,9 @@ type server struct {
 
 	// pointBudgets 协议名 → 该协议声明的整段扫描预算。理由同 probeBudgets。
 	pointBudgets map[string]time.Duration
+
+	// topicBudgets 协议名 → 该协议声明的条目列表查询预算。理由同 probeBudgets。
+	topicBudgets map[string]time.Duration
 
 	// serialProtocols 哪些协议独占串行总线（Meta.Protocols[].SerialExclusive）。
 	//
@@ -489,6 +535,24 @@ func serve(r io.Reader, w io.Writer, closer io.Closer, factories Factories, meta
 		}
 	}
 
+	// 条目列表查询同上：声明了 TopicList 必须有 lister，并把预算表预计算出来。
+	topicBudgets := make(map[string]time.Duration)
+	for _, p := range meta.Protocols {
+		if p.TopicList == nil {
+			continue
+		}
+		if _, ok := caps.TopicListers[p.Name]; !ok {
+			return fmt.Errorf("driversdk: 协议 %q 声明了 TopicList 但没有对应的 lister"+
+				"（TopicListers 的键必须与 Meta.Protocols[].Name 一致）", p.Name)
+		}
+		topicBudgets[p.Name] = time.Duration(p.TopicList.MaxBudgetMs) * time.Millisecond
+	}
+	for name := range caps.TopicListers {
+		if _, ok := topicBudgets[name]; !ok {
+			Logf("driversdk: lister %q 未在 Meta 中声明 TopicList，该 lister 不会被调用", name)
+		}
+	}
+
 	// 本进程内注册类型，供作者的 Read 内部解析 addr.DataType（与内置驱动同构）。
 	for _, dt := range meta.Types {
 		driver.GetTypeRegistry().ForProtocol(meta.Scope).Register(dt)
@@ -501,9 +565,11 @@ func serve(r io.Reader, w io.Writer, closer io.Closer, factories Factories, meta
 		factories:          factories,
 		probers:            caps.Probers,
 		finders:            caps.PointFinders,
+		topicListers:       caps.TopicListers,
 		meta:               meta,
 		probeBudgets:       probeBudgets,
 		pointBudgets:       pointBudgets,
+		topicBudgets:       topicBudgets,
 		serialProtocols:    serialProtocols,
 		writableProtocols:  writableProtocols,
 		streamingProtocols: streamingProtocols,
@@ -854,6 +920,9 @@ func (s *server) handle(f pluginwire.Frame) {
 	case pluginwire.MethodDiscoverPoints:
 		s.handleDiscoverPoints(f)
 
+	case pluginwire.MethodListTopics:
+		s.handleListTopics(f)
+
 	case pluginwire.MethodStreamOpen:
 		s.handleStreamOpen(f)
 
@@ -953,6 +1022,48 @@ func (s *server) handleProbe(f pluginwire.Frame) {
 	s.reply(f.ID, ProbeReply{Devices: devices}, pluginwire.NewRemoteError(err))
 }
 
+// handleListTopics 处理一次条目列表查询。
+//
+// 结构与 handleProbe 同构（无会话、无临时实例、不查会话表）：它是一次纯函数式
+// 的元数据查询，面向表单里尚未保存的连接配置，因此既不需要也不应该碰正在采集
+// 的会话。
+func (s *server) handleListTopics(f pluginwire.Frame) {
+	var p ListTopicsParams
+	if !s.decode(f, &p) {
+		return
+	}
+
+	lister, ok := s.topicListers[p.Protocol]
+	if !ok {
+		// 网关只会向「Meta 里声明了 TopicList」的协议派发 listTopics，走到这里
+		// 说明两侧对能力的认知不一致。如实报错，别静默返回空列表。
+		s.reply(f.ID, nil, &pluginwire.RemoteError{
+			Message: fmt.Sprintf("protocol %q does not support listing topics", p.Protocol),
+		})
+		return
+	}
+
+	budget := s.listTopicsBudget(p.Protocol, p.BudgetMs)
+	result, err := lister(ListTopicsRequest{
+		Protocol:     p.Protocol,
+		ProtocolJSON: p.ProtocolJSON,
+		Budget:       budget,
+		Deadline:     time.Now().Add(budget),
+	})
+	// 统一用**值**过线并保证 Topics 是 [] 而不是 null：nil 指针或 nil 切片在
+	// JSON 里是 null，而调用方期望一个数组。空列表是正常成功。
+	if result == nil {
+		result = &driver.TopicListResult{}
+	}
+	if result.Topics == nil {
+		result.Topics = []driver.TopicInfo{}
+	}
+	s.reply(f.ID, ListTopicsReply{
+		Topics:    result.Topics,
+		ElapsedMs: result.ElapsedMs,
+	}, pluginwire.NewRemoteError(err))
+}
+
 // probeBudget 本次探测实际采用的时间预算。
 //
 // 取「本协议声明的 MaxBudgetMs」与「网关请求值」的较小者：**插件是必须不超时的
@@ -967,6 +1078,11 @@ func (s *server) probeBudget(protocol string, requestedMs int) time.Duration {
 // pointBudget 本次点位扫描实际采用的时间预算。语义与 probeBudget 完全一致。
 func (s *server) pointBudget(protocol string, requestedMs int) time.Duration {
 	return clampBudget(s.pointBudgets[protocol], requestedMs)
+}
+
+// listTopicsBudget 本次条目列表查询实际采用的时间预算。语义与 probeBudget 完全一致。
+func (s *server) listTopicsBudget(protocol string, requestedMs int) time.Duration {
+	return clampBudget(s.topicBudgets[protocol], requestedMs)
 }
 
 // clampBudget 取「插件声明的预算」与「网关请求值」的较小者；请求值 <= 0 视为未指定。

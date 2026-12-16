@@ -287,3 +287,30 @@ type DiscoverPointsParams struct {
 // DiscoverPointsReply 点位扫描的应答。直接复用契约类型，不另包一层 ——
 // 与 discover/probe 的取舍一致（那边也只有 Devices/Errors，包装只会多一层解引用）。
 type DiscoverPointsReply = driver.PointScanResult
+
+// ListTopicsParams listTopics（条目列表查询）请求参数。
+//
+// 与 probe 一样**不带 session**：这不是扫描任务，不分配会话、不持有跨调用资源，
+// 调用方永远不会为它调 Close。与 discoverPoints 也不同 —— 后者复用已存在设备的
+// 采集会话，而 listTopics 面向**尚未保存**的表单配置，只读连接相关字段。
+//
+// 本类型**刻意只走 JSON**（不实现 pluginwire.BinaryEncoder）：理由同 ProbeParams，
+// driversdk/topiclist_test.go 的 TestListTopicsParamsStayJSON 钉住这一点。
+type ListTopicsParams struct {
+	// Protocol 目标协议名（Meta.Protocols 中的一项）。
+	Protocol string `json:"protocol"`
+
+	// ProtocolJSON 表单当前的协议配置（尚未保存，可能不完整）。
+	//
+	// **实现只能读取连接相关字段，不得要求整份配置通过 ParseConfig**：调用方
+	// 点按钮的场景恰恰可能是 topics 文本框还空着或写坏了。读不到连接字段时
+	// 返回明确的错误（由网关展示给用户），而不是零值静默。
+	ProtocolJSON string `json:"protocolJson"`
+
+	// BudgetMs 网关希望本次查询占用的时间上限（毫秒）。插件实际采用的预算取
+	// **自己声明的 MaxBudgetMs 与该值的较小者**；<= 0 视为未指定，用声明值。
+	BudgetMs int `json:"budgetMs,omitempty"`
+}
+
+// ListTopicsReply 条目列表查询的应答。直接复用契约类型，与 DiscoverPointsReply 同取舍。
+type ListTopicsReply = driver.TopicListResult

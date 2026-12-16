@@ -7,6 +7,38 @@ All notable changes to the iot-gateway SDK are documented here, following
 each release, followed by English entries. The wire protocol has its own
 `APIVersion`; see the compatibility table in README.md.
 
+## [0.9.0] - 2026-12-16
+
+### 新增
+
+- **可选表单条目列表能力 `Meta.Protocols[].TopicList` + `listTopics`**：协议可声明
+  `driver.TopicListSpec`，并在 `driversdk.Capabilities.TopicListers` 里提供
+  `ListTopicsFunc`，按表单当前的 `protocolJson` 读取设备上已有的 topic / 条目
+  （`driver.TopicListResult{Topics []driver.TopicInfo{Name, Type}}`），供前端回填
+  配置表单。它是**表单辅助**而非扫描任务：无会话、无部分结果、不要求配置通过
+  完整解析（`topics` 等字段可能还空着），串口协议也允许声明。
+- 线协议新增 `listTopics`（纯 JSON 冷路径，无会话）。网关只对声明了 `TopicList`
+  的协议派发；未声明的协议被派发时返回错误而不是空结果。
+- 该能力为纯增量，`APIVersion` 保持 6（照 v0.8.0 Actions 的先例）：旧网关不调用
+  新方法，旧插件无声明时新网关不显示入口。
+
+### Added
+
+- **Optional form topic-list capability `Meta.Protocols[].TopicList` + `listTopics`**:
+  a protocol can declare `driver.TopicListSpec` and provide a `ListTopicsFunc` in
+  `driversdk.Capabilities.TopicListers` to read the device's existing topics/entries
+  from the current form `protocolJson`
+  (`driver.TopicListResult{Topics []driver.TopicInfo{Name, Type}}`), so the frontend
+  can fill the configuration form. It is a form-assist query, not a scan job: no
+  session, no partial results, and it must not require a fully valid device config
+  (`topics` may still be empty); serial protocols are allowed to declare it.
+- New wire method `listTopics` (JSON-only cold path, no session). The gateway calls
+  it only for protocols declaring `TopicList`; dispatching it to an undeclared
+  protocol returns an error rather than an empty result.
+- Purely additive: `APIVersion` stays 6 (following the v0.8.0 Actions precedent) —
+  old gateways never call the new method, and new gateways show no entry for old
+  plugins without the declaration.
+
 ## [0.8.0] - 2026-12-14
 
 ### 新增
